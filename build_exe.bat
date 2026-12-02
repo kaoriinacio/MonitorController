@@ -13,7 +13,7 @@ if errorlevel 1 goto erro
 
 echo.
 echo [2/3] Gerando o EXE / Building the EXE...
-%PY% -m PyInstaller --noconsole --onefile --clean --name MonitorController --icon assets\icon.ico --add-data "assets;assets" --collect-all customtkinter --collect-submodules monitorcontrol monitor_controller.py
+%PY% -m PyInstaller --noconsole --onefile --clean --name MonitorController --icon assets\icon.ico --add-data "assets;assets" --collect-all customtkinter --collect-submodules monitorcontrol --collect-submodules qrcode monitor_controller.py
 if errorlevel 1 goto erro
 
 echo.
