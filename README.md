@@ -41,6 +41,7 @@ Foi feito pensando em quem está com os **botões do monitor quebrados**, difíc
 - **Perfis:** salve as configurações atuais e aplique depois, inclusive automaticamente ao ligar o PC.
 - **Escurecer por software:** filtro escuro por cima da tela, para quando o monitor não aceita DDC/CI.
 - **Aba Avançado:** controle do menu OSD/botões, resets, scanner de códigos VCP, leitura das *capabilities* e leitura/escrita manual de qualquer código.
+- **Controle pelo celular:** uma página no navegador do celular (mesmo Wi-Fi) com brilho, contraste, entrada, cores e perfis. Veja [Controle pelo celular](#-controle-pelo-celular).
 
 ## Capturas de tela
 
@@ -104,7 +105,24 @@ MonitorController.exe --profile NOME_DO_PERFIL --monitor 2
 
 Para rodar a cada logon: aperte `Win + R`, digite `shell:startup` e coloque ali um atalho para o `.exe` com `--profile NOME_DO_PERFIL` no destino. Os perfis ficam em `%APPDATA%\MonitorController\profiles.json`.
 
-Outras opções: `--lang pt` / `--lang en` (idioma) e `--demo` (monitores simulados, para testar a interface sem um monitor real).
+Outras opções: `--lang pt` / `--lang en` (idioma), `--demo` (monitores simulados, para testar a interface sem um monitor real), `--minimized` (abre minimizado) e `--serve` (só o servidor do celular, sem janela).
+
+## 📱 Controle pelo celular
+
+1. No programa, abra a aba **Celular** e ligue **Ativar controle pelo celular**.
+2. No celular (conectado ao **mesmo Wi-Fi** do PC), abra o endereço mostrado (ex.: `http://192.168.0.10:8765`) ou leia o QR code.
+3. Digite o **PIN** mostrado na aba (dá para trocar ou gerar outro).
+4. Pronto: sliders, entrada, cores e perfis, igual ao programa. Dica: no navegador do celular, use **Adicionar à tela inicial** para ter um atalho.
+
+Detalhes:
+
+- O programa precisa estar aberto no PC (pode ficar minimizado). Para iniciar com o Windows, crie um atalho em `shell:startup` com `MonitorController.exe --minimized`. Para rodar só o servidor, sem janela: `MonitorController.exe --serve` (opcional: `--port 9000`; o PIN fica em `%APPDATA%\MonitorController\config.json`).
+- Na primeira vez o **Firewall do Windows** pode perguntar: permita em **redes privadas**.
+- Pelo celular dá para mexer só nos controles que o programa mostra (sem resets e sem escrita manual de códigos).
+- A porta padrão é `8765`. Para mudar, edite `remote_port` no `config.json`.
+- **Segurança:** a conexão é HTTP simples protegida apenas pelo PIN, com bloqueio de 1 minuto após 5 erros seguidos. Use só em rede de confiança e **nunca** abra essa porta no roteador.
+- Trocar a entrada pelo celular pode deixar o monitor sem sinal, e aí só os botões físicos resolvem (o programa pede confirmação).
+- Opcional: `pip install qrcode` para o programa mostrar o QR code (já está no `requirements.txt`).
 
 ## O monitor não responde. E agora?
 
@@ -156,6 +174,7 @@ It's made for people with **broken or hard-to-reach monitor buttons**, or anyone
 - **Profiles:** save the current settings and apply them later, even automatically at startup.
 - **Software dimmer:** a dark overlay on top of the screen for monitors that don't accept DDC/CI.
 - **Advanced tab:** OSD/buttons control, resets, VCP code scanner, *capabilities* viewer and manual read/write of any code.
+- **Phone control:** a web page for your phone's browser (same Wi-Fi) with brightness, contrast, input, colors and profiles. See [Phone control](#-phone-control).
 
 ## Requirements
 
@@ -207,7 +226,24 @@ MonitorController.exe --profile PROFILE_NAME --monitor 2
 
 To run it at every logon: press `Win + R`, type `shell:startup` and drop a shortcut to the `.exe` there with `--profile PROFILE_NAME` in the target. Profiles are stored in `%APPDATA%\MonitorController\profiles.json`.
 
-Other flags: `--lang pt` / `--lang en` (language) and `--demo` (simulated monitors, to try the UI without real hardware).
+Other flags: `--lang pt` / `--lang en` (language), `--demo` (simulated monitors, to try the UI without real hardware), `--minimized` (start minimized) and `--serve` (phone server only, no window).
+
+## 📱 Phone control
+
+1. In the app, open the **Phone** tab and turn on **Enable phone control**.
+2. On your phone (on the **same Wi-Fi** as the PC), open the address shown (e.g. `http://192.168.0.10:8765`) or scan the QR code.
+3. Enter the **PIN** shown in the tab (you can change it or generate a new one).
+4. Done: sliders, input, colors and profiles, just like the app. Tip: use **Add to Home Screen** in your phone's browser for a shortcut.
+
+Details:
+
+- The app must be running on the PC (it can stay minimized). To start with Windows, add a shortcut to `shell:startup` with `MonitorController.exe --minimized`. To run only the server, with no window: `MonitorController.exe --serve` (optional: `--port 9000`; the PIN is stored in `%APPDATA%\MonitorController\config.json`).
+- The first time, **Windows Firewall** may ask: allow it on **private networks**.
+- From the phone you can only change the controls the app shows (no resets, no manual code writes).
+- The default port is `8765`. To change it, edit `remote_port` in `config.json`.
+- **Security:** the connection is plain HTTP protected only by the PIN, with a 1-minute lockout after 5 wrong attempts in a row. Use it on a trusted network only and **never** forward this port on your router.
+- Switching input from the phone can leave the monitor without signal, and only the physical buttons will fix it (the app asks for confirmation).
+- Optional: `pip install qrcode` so the app shows the QR code (already in `requirements.txt`).
 
 ## My monitor doesn't respond
 
