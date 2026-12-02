@@ -10,6 +10,9 @@ NOTICE / AVISO
 Run / Rodar:       python monitor_controller.py
 Demo (no monitor): python monitor_controller.py --demo
 CLI:               MonitorController.exe --profile NAME [--monitor N]
+Phone control:     enable it in the "Phone / Celular" tab, or run headless:
+                   MonitorController.exe --serve [--port N]
+                   (add --minimized to start the window minimized)
 Language:          --lang pt | --lang en
 """
 from __future__ import annotations
@@ -20,6 +23,7 @@ import os
 import pprint
 import queue
 import re
+import secrets
 import sys
 import threading
 import time
@@ -35,10 +39,12 @@ try:
     from monitorcontrol import get_monitors
 except ImportError:
     raise SystemExit("Missing dependency / Falta dependência:  pip install monitorcontrol")
+from remote_server import RemoteServer, local_ips
 
 APP_NAME = "MonitorController"
 APP_ID = "MonitorController"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+DEFAULT_PORT = 8765
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_ID)
 CFG_FILE = os.path.join(CFG_DIR, "config.json")
 PROFILES_FILE = os.path.join(CFG_DIR, "profiles.json")
@@ -97,6 +103,15 @@ def T(pt, en):
 
 def tr(x):
     return (x[0] if LANG == "pt" else x[1]) if isinstance(x, tuple) else x
+
+
+def load_config():
+    try:
+        with open(CFG_FILE, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+            return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
 
 
 def save_config(**kw):
@@ -288,6 +303,156 @@ def cli_apply(name, idx):
         except Exception as e:
             print(f"Error {code}: {e}")
         time.sleep(0.1)
+
+
+# ------------------------------------------------------------------ phone / remote control
+class RemoteBackend:
+    """What the phone page sees: the same controls as the window, read and written through DDC/CI.
+    Only the controls the window also shows can be changed from the phone (no raw VCP writes, no resets)."""
+
+    def __init__(self, monitors, on_change=None):
+        self.monitors = monitors
+        self.on_change = on_change
+        self.cache = {}
+        self.plock = threading.Lock()
+
+    def _check(self, idx):
+        if not isinstance(idx, int) or not 0 <= idx < len(self.monitors):
+            raise ValueError("monitor not found")
+        return idx
+
+    def _entry(self, idx, refresh=False):
+        with self.plock:
+            if refresh or idx not in self.cache:
+                self.cache[idx] = self._probe(idx)
+            return self.cache[idx]
+
+    def _probe(self, idx):
+        ddc = Ddc(self.monitors[idx])
+        info = parse_caps(ddc.capabilities())
+        data = {}
+        for code in PROBE:
+            r = ddc.try_get(code, tries=2 if (not info["codes"] or code in info["codes"]) else 1)
+            if r:
+                data[code] = r
+        allowed = info["allowed"]
+        controls, spec = [], {}
+        for code, label, page, table in CHOICES:
+            if code not in data:
+                continue
+            cur = data[code][0] & 0xFF
+            vals = list(allowed.get(code) or table.keys())
+            if cur not in vals:
+                vals.insert(0, cur)
+            controls.append({
+                "kind": "choice", "code": code, "label": tr(label), "group": tr(label), "page": page,
+                "value": cur, "danger": code == 0x60,
+                "options": [{"value": v, "label": table.get(v, f"0x{v:02X}")} for v in vals]})
+            spec[code] = ("choice", set(vals))
+        for code, label, page, group in SLIDERS:
+            r = data.get(code)
+            if not r or r[1] <= 0:
+                continue
+            cur, mx = r
+            controls.append({"kind": "slider", "code": code, "label": tr(label), "group": tr(group), "page": page,
+                             "value": min(cur, mx), "max": mx})
+            spec[code] = ("slider", mx)
+        for code, label, page, group, on_v, off_v in TOGGLES:
+            if code not in data:
+                continue
+            controls.append({"kind": "toggle", "code": code, "label": tr(label), "page": page,
+                             "group": tr(group) if group else T("Controles do monitor", "Monitor controls"),
+                             "value": (data[code][0] & 0xFF) == on_v, "on": on_v, "off": off_v})
+            spec[code] = ("toggle", {on_v, off_v})
+        names = {"image": T("Imagem", "Picture"), "color": T("Cores", "Color"), "input": T("Entrada", "Input"),
+                 "adv": T("Avançado", "Advanced")}
+        pages = [{"key": k, "label": v} for k, v in names.items() if any(c["page"] == k for c in controls)]
+        return {"ddc": ddc, "info": info, "controls": controls, "spec": spec, "pages": pages,
+                "by_code": {c["code"]: c for c in controls}}
+
+    def state(self, idx, refresh=False):
+        idx = self._check(idx)
+        e = self._entry(idx, refresh)
+        model = " · ".join(b for b in (e["info"]["model"],
+                                       f"MCCS {e['info']['mccs']}" if e["info"]["mccs"] else None) if b)
+        return {"monitor": idx, "monitors": [f"{T('Monitor', 'Monitor')} {i + 1}" for i in range(len(self.monitors))],
+                "model": model, "pages": e["pages"], "controls": e["controls"], "profiles": list(load_profiles())}
+
+    def set_value(self, idx, code, value):
+        idx = self._check(idx)
+        e = self._entry(idx)
+        kind, arg = e["spec"].get(code, (None, None))
+        if kind is None:
+            raise ValueError("control not available on this monitor")
+        if kind == "slider" and not 0 <= value <= arg:
+            raise ValueError("value out of range")
+        if kind != "slider" and value not in arg:
+            raise ValueError("value not allowed")
+        e["ddc"].set(code, value)
+        c = e["by_code"][code]
+        c["value"] = (value == c["on"]) if kind == "toggle" else value
+
+    def apply_profile(self, idx, name):
+        idx = self._check(idx)
+        profs = load_profiles()
+        if name not in profs:
+            raise ValueError("profile not found")
+        for code, val in profs[name].items():
+            try:
+                self.set_value(idx, int(code, 16), int(val))
+            except Exception:
+                continue  # unknown / unsupported / out of range for this monitor
+            time.sleep(0.1)
+        if self.on_change:
+            self.on_change()
+
+
+def new_pin():
+    return f"{secrets.randbelow(10 ** 6):06d}"
+
+
+def make_remote_server(backend, port=None):
+    cfg = load_config()
+    pin = str(cfg.get("remote_pin") or "")
+    if not (pin.isdigit() and 4 <= len(pin) <= 12):
+        pin = new_pin()
+        save_config(remote_pin=pin)
+    if port is None:
+        try:
+            port = int(cfg.get("remote_port", DEFAULT_PORT))
+        except (TypeError, ValueError):
+            port = DEFAULT_PORT
+    return RemoteServer(backend, pin, port)
+
+
+def qr_image(text):
+    """PIL image with a QR code, or None when the optional 'qrcode' package is missing."""
+    try:
+        import qrcode
+        qr = qrcode.QRCode(border=2, box_size=6)
+        qr.add_data(text)
+        qr.make(fit=True)
+        return qr.make_image(fill_color="black", back_color="white").get_image().convert("RGB")
+    except Exception:
+        return None
+
+
+def serve_only(demo=False, port=None):
+    """Headless mode: just the phone server, no window (for starting with Windows)."""
+    mons = list(demo_monitors() if demo else get_monitors())
+    srv = make_remote_server(RemoteBackend(mons), port)
+    try:
+        srv.start()
+    except OSError as e:
+        raise SystemExit(f"Could not open port {srv.port} / Não foi possível abrir a porta {srv.port}: {e}")
+    ips = local_ips() or ["localhost"]
+    print(f"MonitorController {VERSION}: " + "  ".join(f"http://{ip}:{srv.port}" for ip in ips))
+    print(f"PIN: {srv.pin}   (Ctrl+C to stop)")
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        srv.stop()
 
 
 # ------------------------------------------------------------------ demo monitors (--demo)
@@ -500,7 +665,7 @@ def ask(parent, title, message, **kw):
 
 # ------------------------------------------------------------------ app
 class App(ctk.CTk):
-    def __init__(self, demo=False):
+    def __init__(self, demo=False, minimized=False):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
         super().__init__(fg_color=BG)
@@ -524,9 +689,15 @@ class App(ctk.CTk):
         except Exception as e:
             self.monitors, self.err = [], str(e)
         self.mon_labels = [f"{T('Monitor', 'Monitor')} {i + 1}" for i in range(len(self.monitors))]
+        self.backend = RemoteBackend(self.monitors, on_change=lambda: self.ui(self.load))
+        self.remote = make_remote_server(self.backend)
+        self._qr = None
         self.build_ui()
         self.after(50, self.poll)
         self.after(250, self.load)
+        self.after(400, self.remote_autostart)
+        if minimized:
+            self.after(600, self.iconify)
 
     # ---- infra
     def set_icon(self):
@@ -616,6 +787,7 @@ class App(ctk.CTk):
         names = {
             "image": T("Imagem", "Picture"), "color": T("Cores", "Color"), "input": T("Entrada", "Input"),
             "adv": T("Avançado", "Advanced"), "prof": T("Perfis", "Profiles"),
+            "remote": T("Celular", "Phone"),
         }
         for key, name in names.items():
             self.tabs.add(name)
@@ -627,6 +799,7 @@ class App(ctk.CTk):
         self.adv_dyn.pack(fill="x")
         self.build_scanner(self.page["adv"])
         self.build_profiles(self.page["prof"])
+        self.build_remote(self.page["remote"])
         if self.err:
             self.status(T("Erro ao listar monitores: ", "Could not list monitors: ") + self.err, "err")
 
@@ -1073,6 +1246,131 @@ class App(ctk.CTk):
                       hover_color=ACCENT_HOVER, font=font(12, True),
                       command=lambda: (self.clipboard_clear(), self.clipboard_append(txt))).pack(pady=(0, 14))
 
+    # ---- phone / remote control
+    def build_remote(self, parent):
+        c = Card(parent, T("Controle pelo celular", "Phone control"))
+        c.pack(fill="x", pady=6)
+        ctk.CTkLabel(
+            c.body, font=font(12), text_color=MUTED, justify="left", wraplength=640,
+            text=T("Abre uma página no navegador do celular (na mesma rede Wi-Fi do PC) com os mesmos controles "
+                   "deste programa: brilho, contraste, entrada, cores e perfis.",
+                   "Opens a page in your phone's browser (same Wi-Fi network as this PC) with the same controls "
+                   "as this app: brightness, contrast, input, colors and profiles.")).pack(anchor="w")
+        self.remote_sw = ctk.CTkSwitch(
+            c.body, text=T("Ativar controle pelo celular", "Enable phone control"), font=font(13), text_color=TEXT,
+            progress_color=ACCENT, button_color=KNOB, button_hover_color="#ffffff", fg_color="#253148",
+            command=self.remote_toggle)
+        self.remote_sw.pack(anchor="w", pady=(12, 4))
+        if self.remote.running:
+            self.remote_sw.select()
+
+        row = ctk.CTkFrame(c.body, fg_color="transparent")
+        row.pack(fill="x", pady=(8, 0))
+        ctk.CTkLabel(row, text="PIN", font=font(12), text_color=MUTED).pack(side="left")
+        self.pin_entry = ctk.CTkEntry(row, width=120, height=34, fg_color=CARD2, border_color=BORDER, text_color=TEXT,
+                                      font=font(14, True))
+        self.pin_entry.pack(side="left", padx=(8, 8))
+        self.pin_entry.insert(0, self.remote.pin)
+        ctk.CTkButton(row, text=T("Salvar PIN", "Save PIN"), height=34, corner_radius=10, fg_color=CARD2,
+                      hover_color=HOVER, text_color=TEXT, font=font(12), command=self.remote_pin_save).pack(side="left")
+        ctk.CTkButton(row, text=T("Gerar novo", "Generate new"), height=34, corner_radius=10, fg_color=CARD2,
+                      hover_color=HOVER, text_color=TEXT, font=font(12), command=self.remote_pin_new).pack(
+            side="left", padx=8)
+
+        self.remote_box = ctk.CTkFrame(c.body, fg_color="transparent")
+        self.remote_box.pack(fill="x", pady=(12, 0))
+        self.remote_refresh()
+
+        n = Card(parent, T("Segurança e dicas", "Safety and tips"))
+        n.pack(fill="x", pady=6)
+        ctk.CTkLabel(
+            n.body, font=font(12), text_color=MUTED, justify="left", wraplength=640,
+            text=T("• Só funciona na rede local (Wi-Fi de casa). Não abra a porta no roteador.\n"
+                   "• A conexão é HTTP simples e protegida só por PIN: use apenas em rede de confiança.\n"
+                   "• O Windows pode perguntar sobre o Firewall na primeira vez: permita em redes privadas.\n"
+                   "• O programa precisa estar aberto (pode ficar minimizado) para o celular funcionar.\n"
+                   "• Para iniciar com o Windows, use um atalho com:  MonitorController.exe --minimized\n"
+                   "  (ou só o servidor, sem janela:  MonitorController.exe --serve)\n"
+                   "• Trocar de entrada pelo celular pode deixar o monitor sem sinal e sem como voltar por aqui.",
+                   "• Works on the local network only (home Wi-Fi). Do not forward the port on your router.\n"
+                   "• The connection is plain HTTP protected only by the PIN: use it on a trusted network.\n"
+                   "• Windows may ask about the Firewall the first time: allow it on private networks.\n"
+                   "• The app must be running (it can stay minimized) for the phone to work.\n"
+                   "• To start with Windows, use a shortcut with:  MonitorController.exe --minimized\n"
+                   "  (or only the server, no window:  MonitorController.exe --serve)\n"
+                   "• Switching input from the phone can leave the monitor without signal and no way back from here.")
+        ).pack(anchor="w")
+
+    def remote_refresh(self):
+        for w in self.remote_box.winfo_children():
+            w.destroy()
+        self._qr = None
+        if not self.remote.running:
+            ctk.CTkLabel(self.remote_box, text=T("Desativado.", "Off."), font=font(12), text_color=MUTED).pack(anchor="w")
+            return
+        urls = [f"http://{ip}:{self.remote.port}" for ip in local_ips()] or [f"http://localhost:{self.remote.port}"]
+        ctk.CTkLabel(self.remote_box, text=T("Abra no celular:", "Open on your phone:"), font=font(12),
+                     text_color=MUTED).pack(anchor="w")
+        for u in urls:
+            e = ctk.CTkEntry(self.remote_box, width=300, height=34, fg_color=CARD2, border_color=BORDER,
+                             text_color=TEXT, font=font(13, True))
+            e.insert(0, u)
+            e.configure(state="readonly")
+            e.pack(anchor="w", pady=3)
+        img = qr_image(urls[0])
+        if img is not None:
+            self._qr = ctk.CTkImage(light_image=img, dark_image=img, size=(160, 160))
+            ctk.CTkLabel(self.remote_box, image=self._qr, text="").pack(anchor="w", pady=(8, 0))
+        else:
+            ctk.CTkLabel(self.remote_box, font=font(11), text_color=MUTED,
+                         text=T("Dica: instale o pacote 'qrcode' (pip install qrcode) para ver um QR code aqui.",
+                                "Tip: install the 'qrcode' package (pip install qrcode) to show a QR code here.")
+                         ).pack(anchor="w", pady=(6, 0))
+
+    def remote_toggle(self):
+        if self.remote_sw.get():
+            try:
+                self.remote.start()
+            except OSError as e:
+                self.remote_sw.deselect()
+                self.status(T(f"Não foi possível abrir a porta {self.remote.port}: {e}",
+                              f"Could not open port {self.remote.port}: {e}"), "err")
+                return
+            save_config(remote_enabled=True)
+            self.status(T("Controle pelo celular ativado", "Phone control on"), "ok")
+        else:
+            self.remote.stop()
+            save_config(remote_enabled=False)
+            self.status(T("Controle pelo celular desativado", "Phone control off"))
+        self.remote_refresh()
+
+    def remote_autostart(self):
+        if not load_config().get("remote_enabled"):
+            return
+        try:
+            self.remote.start()
+        except OSError as e:
+            self.status(T(f"Controle pelo celular: porta {self.remote.port} ocupada ({e})",
+                          f"Phone control: port {self.remote.port} is busy ({e})"), "err")
+            return
+        self.remote_sw.select()
+        self.remote_refresh()
+
+    def remote_pin_save(self, pin=None):
+        pin = (pin if isinstance(pin, str) else self.pin_entry.get()).strip()
+        if not (pin.isdigit() and 4 <= len(pin) <= 12):
+            self.status(T("O PIN deve ter de 4 a 12 números", "The PIN must be 4 to 12 digits"), "err")
+            return
+        self.remote.pin = pin
+        save_config(remote_pin=pin)
+        self.status(T("PIN salvo", "PIN saved"), "ok")
+
+    def remote_pin_new(self):
+        pin = new_pin()
+        self.pin_entry.delete(0, "end")
+        self.pin_entry.insert(0, pin)
+        self.remote_pin_save(pin)
+
     # ---- profiles
     def build_profiles(self, parent):
         c = Card(parent, T("Perfis", "Profiles"))
@@ -1176,7 +1474,17 @@ def main():
         idx = int(args[args.index("--monitor") + 1]) - 1 if "--monitor" in args else 0
         cli_apply(name, idx)
         return
-    App(demo="--demo" in args).mainloop()
+    if "--serve" in args:
+        port = None
+        if "--port" in args:
+            i = args.index("--port")
+            try:
+                port = int(args[i + 1])
+            except (IndexError, ValueError):
+                raise SystemExit("--port needs a number / --port precisa de um número")
+        serve_only(demo="--demo" in args, port=port)
+        return
+    App(demo="--demo" in args, minimized="--minimized" in args).mainloop()
 
 
 if __name__ == "__main__":
