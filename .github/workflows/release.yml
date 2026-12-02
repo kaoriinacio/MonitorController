@@ -1,0 +1,45 @@
+name: Build EXE for release
+
+# Runs when you publish a Release on GitHub: builds MonitorController.exe on a
+# Windows machine and attaches it to that same Release.
+# Roda quando você publica um Release: gera o MonitorController.exe num Windows
+# do GitHub e anexa nesse mesmo Release.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach the exe to (e.g. v1.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        shell: bash
+        run: python -m pip install --upgrade pip -r requirements.txt pyinstaller
+
+      - name: Build EXE
+        shell: bash
+        run: >
+          python -m PyInstaller --noconsole --onefile --clean --name MonitorController
+          --icon assets/icon.ico --add-data "assets;assets" --collect-all customtkinter
+          --collect-submodules monitorcontrol --collect-submodules qrcode monitor_controller.py
+
+      - name: Attach EXE to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: gh release upload "$TAG" dist/MonitorController.exe --clobber --repo "${{ github.repository }}"
